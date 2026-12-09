@@ -226,9 +226,29 @@ def test_same_day_retry_resumes_after_the_last_checked_song(tmp_path, monkeypatc
         checked.append(w["title"])
         return None, "catalog:unavailable"
     monkeypatch.setattr(fetch_songs, "fetch_one", miss)
+    monkeypatch.setattr(fetch_songs, "_chart", lambda _: [])
+    monkeypatch.setattr(fetch_songs, "_fallback_charts", lambda: [])
     for args.tries in (3, 1, 1, 1):
         fetch_songs.run(args, sleep=lambda _: None)
     assert checked == ["One", "Two", "Three", "One", "Two", "Three"]
+
+
+def test_fresh_chart_precedes_bounded_rechecks(tmp_path, monkeypatch, capsys):
+    names = [f"Старая {i}" for i in range(12)]
+    args = run_args(tmp_path, "".join(f"A | {t} | | |\n" for t in names), download_only=True)
+    old = {fetch_songs.key("A", t): dict(status="skipped", date="2026-01-01", song="A - " + t,
+                                        file="", detail="catalog:unavailable") for t in names}
+    fetch_songs.save_memory(tmp_path / "memory.md", {"done": {}, "skipped": old})
+    checked = []
+    def miss(w, *args, **kwargs):
+        checked.append(w["title"])
+        return None, "catalog:unavailable"
+    monkeypatch.setattr(fetch_songs, "fetch_one", miss)
+    monkeypatch.setattr(fetch_songs, "_fallback_charts", lambda: [("second", lambda _: [{"title": "A - Новая"}])])
+    fetch_songs.run(args, fetch_chart=lambda _: [], sleep=lambda _: None)
+    report = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert checked == ["Новая", *names[:6]]
+    assert report["left_unchecked"] == 6 and report["rechecked_skipped"] == 6
 
 
 def test_run_journal_dedup_and_retry_window(tmp_path, monkeypatch):

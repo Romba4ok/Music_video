@@ -22,6 +22,7 @@ from .batch import parse_queue
 from .common import ROOT, http_summary, license_ok, load_config, parse_name, safe_err
 
 RETRY_DAYS = 14  # a skipped song is searched again after this long (new uploads appear)
+MAX_PREFETCH_RECHECKS = 6  # per automatic run, after untried queue and chart songs
 MIN_SEC, MAX_SEC = 90, 600  # full composition: not a 30 s preview, not a mix
 
 
@@ -395,7 +396,7 @@ def run(a, cfg=None, searchers=None, fetch_chart=None, sleep=time.sleep, find=No
     sig = search_signature(cfg)
     if download_only:
         sig = hashlib.sha1((sig + ":download-only-lyrics-v4").encode()).hexdigest()[:8]
-    # Public catalogs exhaust the existing queue before asking for chart additions.
+    # Public catalogs start with the owner's untried queue entries.
     cands = wanted(cfg, qtext, (lambda cfg: []) if download_only else fetch_chart, taste)
     got, tries, dead, blocked, retried, skip_kinds, src_states = [], 0, set(), 0, 0, {}, {}
     sources.STATS.clear()
@@ -404,6 +405,9 @@ def run(a, cfg=None, searchers=None, fetch_chart=None, sleep=time.sleep, find=No
         print("songs: MUSICBRAINZ_CONTACT не настроен: MusicBrainz получит User-Agent 'VYBEX/1.0' без контакта (задайте переменную репозитория с вашим адресом или URL проекта)", file=sys.stderr)
     links, per_song = [], []  # links: (song, page, note) found by the official stage; per_song: one report row per checked song
     pending = []  # (wanted song, key, previous skipped row or None)
+    old_tracks = []
+    deferred_rechecks = 0
+    limit_rechecks = download_only and replacement_attempts is None and not a.force_retry
     skipped_known, chart_checked, queue_added = 0, not download_only, []
     charts = iter([("primary", fetch_chart or _chart), *_fallback_charts()]) if download_only and replacement_attempts is None else iter(())
     chart_log = []
@@ -418,7 +422,10 @@ def run(a, cfg=None, searchers=None, fetch_chart=None, sleep=time.sleep, find=No
                 continue
             sk = state['skipped'].get(k)
             if sk is None or needs_recheck(sk, sig, today, a.force_retry) or (a.previews and k in qkeys):
-                pending.append((w, k, sk))
+                if sk and limit_rechecks:
+                    old_tracks.append((w, k, sk))
+                else:
+                    pending.append((w, k, sk))
             else:
                 blocked += 1
 
@@ -459,10 +466,15 @@ def run(a, cfg=None, searchers=None, fetch_chart=None, sleep=time.sleep, find=No
     while len(got) < a.max and tries < try_limit and time.monotonic() < deadline:
         if done_n == len(pending):
             chart = next(charts, None)
-            if chart is None:
+            if chart is not None:
+                refill_from_chart(*chart)
+                continue
+            if not old_tracks:
                 break
-            refill_from_chart(*chart)
-            continue
+            old_tracks.sort(key=lambda item: (item[2]["date"], journal_order[item[1]]))
+            pending.extend(old_tracks[:MAX_PREFETCH_RECHECKS])
+            deferred_rechecks = max(0, len(old_tracks) - MAX_PREFETCH_RECHECKS)
+            old_tracks.clear()
         w, k, sk = pending[done_n]
         done_n += 1
         if replacement_attempts is not None:
@@ -534,12 +546,13 @@ def run(a, cfg=None, searchers=None, fetch_chart=None, sleep=time.sleep, find=No
     octx.save()
     if links:
         official.save_links(state_f.with_name("song-links.md"), links, today)
+    unchecked = len(pending) - done_n + len(old_tracks) + deferred_rechecks
     report = {"download_only": download_only, "usage_rights": "not_evaluated" if download_only else "policy_checked",
               "configured_sources": cfg.get('sources', {}).get('order', []),
               "skipped_known": skipped_known, "chart_checked": chart_checked, "charts": chart_log,
               "queue_added": queue_added, "queue_update_file": str(queue_update) if queue_update else None,
-              "songs": per_song,"candidates": len(cands), "eligible": len(pending) + blocked, "blocked_recent": blocked, "rechecked_skipped": retried, "checked": tries,
-              "left_unchecked": len(pending) - done_n, "downloaded": got, "skipped_total": len(state["skipped"]),
+              "songs": per_song,"candidates": len(cands), "eligible": tries + unchecked + blocked, "blocked_recent": blocked, "rechecked_skipped": retried, "checked": tries,
+              "left_unchecked": unchecked, "downloaded": got, "skipped_total": len(state["skipped"]),
               "skip_reasons": skip_kinds, "source_states": src_states, "sources": sources.STATS, "http": http_summary(), "musicbrainz_contact": bool(octx.contact), "signature": sig, "force_retry": bool(a.force_retry)}
     print(json.dumps(report, ensure_ascii=False))
     return got
